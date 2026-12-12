@@ -1,0 +1,8 @@
+[Plymouth Theme]
+Name=Anime
+Description=Looping anime GIF boot splash
+ModuleName=script
+
+[script]
+ImageDir=/usr/share/plymouth/themes/anime
+ScriptFile=/usr/share/plymouth/themes/anime/anime.script

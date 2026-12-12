@@ -402,5 +402,7 @@
   "iconThemeDark": "Tela-circle-purple-dark",
   "blurLayerOutlineOpacity": 0,
   "blurBorderEnabled": false,
-  "displayProfileAutoSelect": true
+  "displayProfileAutoSelect": true,
+  "fontFamily": "Adwaita Sans",
+  "monoFontFamily": "Adwaita Mono"
 }

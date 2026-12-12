@@ -221,21 +221,23 @@ window-rule {
     match app-id="kitty"
     draw-border-with-background false
 }
-// Meeting/call của Teams (bản Flatpak) float riêng, không chiếm cột.
-// shortcut: chỉ khớp title có "Meeting"/"Call"; meeting đặt tên theo chủ đề có thể không khớp.
+// Meeting/call của Teams (bản Flatpak) float riêng: rule theo title không ăn (Teams đặt title sau lúc mở)
+// ⇒ teams-float.py nghe event-stream, float mọi cửa sổ Teams mở sau cửa sổ chính.
+spawn-at-startup "~/.local/bin/niri-teams-float"
+// Cửa sổ «N lời nhắc» (lịch) của Thunderbird float; thông báo thư mới đi qua DMS nên không cần rule.
 window-rule {
-    match app-id=r#"^com\.github\.IsmaelMartinez\.teams_for_linux$"# title=r#"(?i)\b(meeting|call)\b"#
+    match app-id=r#"^thunderbird"# title=r#"(?i)^\d+ (lời nhắc|reminders?)$"#
     open-floating true
 }
 window-rule {
-    match app-id=r#"^firefox$"#
+    match app-id=r#"^firefox(_firefox)?$"#
     match app-id=r#"^google-chrome$"#
     exclude title="^Picture[- ]in[- ][Pp]icture$"
     open-maximized-to-edges true
 }
-// PiP của Firefox/Chrome float riêng; nếu không sẽ bị tile theo layout.
+// PiP của Firefox/Chrome float riêng; chỉ khớp title vì PiP của Chrome có app-id rỗng.
 window-rule {
-    match app-id=r#"^(firefox|google-chrome)$"# title=r#"^Picture[- ]in[- ][Pp]icture$"#
+    match title=r#"^Picture[- ]in[- ][Pp]icture$"#
     open-floating true
 }
 debug {

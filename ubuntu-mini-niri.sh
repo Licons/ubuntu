@@ -2,6 +2,8 @@
 set -euo pipefail
 # sudo xoá env (env_reset) ⇒ export DEBIAN_FRONTEND không tới apt; truyền thẳng qua mọi lệnh sudo.
 sudo() { command sudo DEBIAN_FRONTEND=noninteractive "$@"; }
+# Ubuntu chưa gộp sbin vào bin: shell gọi script có thể thiếu /usr/sbin (visudo, …) ⇒ tự thêm.
+export PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"
 
 # Ubuntu 26.04 minimal (không GNOME/GDM): dựng luôn phiên niri + DMS + greeter,
 # cấu hình, app làm việc, dev tools. Máy không có GNOME nên không gỡ app GNOME.
@@ -31,6 +33,16 @@ GIT_EMAIL=${GIT_EMAIL:-$(git config --global user.email 2>/dev/null || true)}
 [[ -n $GIT_EMAIL ]] || read -rp "Git user.email: " GIT_EMAIL
 [[ -n $GIT_NAME && -n $GIT_EMAIL ]] || { echo "Cần tên và email git (hoặc đặt GIT_NAME/GIT_EMAIL)." >&2; exit 1; }
 
+echo "==> sudo không hỏi mật khẩu cho $USER"
+# Máy cá nhân: chỉ hỏi mật khẩu sudo một lần ở đây, các bước sau và mọi lần sudo trong terminal về sau thì không.
+# Ubuntu 26.04 dùng sudo-rs, vẫn đọc /etc/sudoers.d; tên tệp không được có dấu chấm (sudo bỏ qua tệp đó).
+# Kiểm cú pháp bằng visudo trước khi chép vào: tệp sudoers sai làm hỏng luôn sudo.
+tmp_sudoers="$(mktemp)"
+printf '%s ALL=(ALL:ALL) NOPASSWD: ALL\n' "$USER" > "$tmp_sudoers"
+visudo -c -f "$tmp_sudoers" >/dev/null
+sudo install -m 0440 -o root -g root "$tmp_sudoers" /etc/sudoers.d/90-nopasswd
+rm -f "$tmp_sudoers"
+
 APT=(sudo apt-get install -y)
 # Chạy từ TTY/SSH có thể chưa có session bus ⇒ gsettings ghi vào memory backend rồi mất;
 # khi đó mở bus riêng để dconf ghi thật vào ~/.config/dconf/user.
@@ -48,8 +60,16 @@ if ! command -v add-apt-repository >/dev/null 2>&1; then
 fi
 
 echo "==> Updating system + PPA Dux Labs"
-sudo add-apt-repository -y ppa:duxlabs/dux-repo
-sudo add-apt-repository -y ppa:duxlabs/dms
+# add-apt-repository gọi API Launchpad: Launchpad trả 504 là nó crash và script dừng (đã gặp lần chạy đầu)
+# ⇒ thử lại 3 lần; PPA đã thêm rồi thì bỏ qua, không gọi Launchpad nữa.
+for ppa in dux-repo dms; do
+  compgen -G "/etc/apt/sources.list.d/duxlabs-ubuntu-$ppa-*.sources" >/dev/null && continue
+  for try in 1 2 3; do
+    sudo add-apt-repository -y "ppa:duxlabs/$ppa" && break
+    (( try < 3 )) || { echo "Không thêm được ppa:duxlabs/$ppa (Launchpad lỗi); chạy lại script sau." >&2; exit 1; }
+    echo "Launchpad lỗi, thử lại sau 15 giây..."; sleep 15
+  done
+done
 sudo apt-get update
 sudo apt-get upgrade -y
 
@@ -69,14 +89,16 @@ echo "==> CLI, shell, fonts, input method, nền tảng desktop"
 
 echo "==> Fish (giống niri/1-base.sh + 4-config.sh)"
 mkdir -p "$HOME/.config/fish/functions"
-# Không ghi đè config.fish đã có: công cụ khác (Hermes, uv…) có thể đã thêm dòng vào đó.
-[[ -e $HOME/.config/fish/config.fish ]] || cat > "$HOME/.config/fish/config.fish" <<'EOF'
+# Luôn ghi đè config.fish: không giữ bản mặc định/khởi tạo cũ; dòng công cụ khác thêm vào (Hermes, uv…) sẽ mất,
+# PATH dưới đây đã có ~/.local/bin.
+cat > "$HOME/.config/fish/config.fish" <<'EOF'
 if status is-interactive
     fastfetch
 end
 
 set -g fish_greeting
-set -gx PATH /usr/bin /usr/local/bin $HOME/.local/bin $HOME/.dotnet/tools $HOME/.opencode/bin
+# Ubuntu còn tách /usr/sbin (visudo, ufw…) và snap để lệnh ở /snap/bin: thiếu thì gõ tay không thấy lệnh.
+set -gx PATH /usr/bin /usr/local/bin $HOME/.local/bin $HOME/.dotnet/tools $HOME/.opencode/bin /usr/local/sbin /usr/sbin /snap/bin
 set -Ux SSL_CERT_DIR "$HOME/.aspnet/dev-certs/trust:/etc/ssl/certs"
 set -x DOTNET_CLI_TELEMETRY_OPTOUT 1
 set -x LC_ALL C.UTF-8
@@ -106,8 +128,9 @@ EOF
 echo "==> niri + DMS + greeter"
 
 # xwayland-satellite không Depends xwayland: thiếu nó thì app X11 (gufw…) không mở được.
+# niri Recommends alacritty + fuzzel nhưng đã có foot + launcher DMS ⇒ `pkg-` (cú pháp apt: gỡ/không cài).
 "${APT[@]}" \
-  niri xwayland xwayland-satellite quickshell dms dux-greeter greetd \
+  niri alacritty- fuzzel- xwayland xwayland-satellite quickshell dms dux-greeter greetd \
   matugen cava cliphist wl-clipboard grim slurp qml6-module-qtmultimedia \
   xdg-desktop-portal-gtk gnome-keyring \
   foot nemo
@@ -126,6 +149,28 @@ if [[ $(fc-list) != *AdwaitaMono* ]]; then
   cp /tmp/adwaita-fonts-49.0/{sans,mono}/*.ttf "$HOME/.local/share/fonts/adwaita/"
   fc-cache -f "$HOME/.local/share/fonts"
 fi
+# Font mặc định của phiên niri: niri (hotkey overlay, màn chụp) và app gọi sans-serif/monospace đi qua
+# fontconfig ⇒ đặt Adwaita Sans/Mono lên đầu, không thì fontconfig chọn Noto Sans / DejaVu Sans Mono.
+mkdir -p "$HOME/.config/fontconfig"
+cat > "$HOME/.config/fontconfig/fonts.conf" <<'EOF'
+<?xml version="1.0"?>
+<!DOCTYPE fontconfig SYSTEM "fonts.dtd">
+<fontconfig>
+  <alias binding="strong">
+    <family>sans-serif</family>
+    <prefer><family>Adwaita Sans</family></prefer>
+  </alias>
+  <alias binding="strong">
+    <family>sans</family>
+    <prefer><family>Adwaita Sans</family></prefer>
+  </alias>
+  <alias binding="strong">
+    <family>monospace</family>
+    <prefer><family>Adwaita Mono</family></prefer>
+  </alias>
+</fontconfig>
+EOF
+fc-cache -f >/dev/null
 
 echo "==> Environment (giống niri/1-base.sh + 2-desktop.sh; áp cho mọi phiên, kể cả GNOME)"
 mkdir -p "$HOME/.config/environment.d"
@@ -173,6 +218,8 @@ mkdir -p "$HOME/.config/niri" "$HOME/.config/dms" "$HOME/Pictures/Icons"
 dms setup headless --compositor niri --skip-existing
 # --backup=numbered: chạy lại không làm mất bản đang dùng (giữ thành *.~N~).
 cp -f --backup=numbered "$NIRI_DIR/config.kdl" "$HOME/.config/niri/"
+# config.kdl spawn-at-startup script này: float cửa sổ họp của Teams.
+install -Dm755 "$NIRI_DIR/teams-float.py" "$HOME/.local/bin/niri-teams-float"
 cp -f --backup=numbered "$NIRI_DIR/dms/settings.json" "$NIRI_DIR/dms/plugin_settings.json" "$HOME/.config/dms/"
 dms plugins restore "$NIRI_DIR/dms/plugins.lock.json"
 cp -f "$SCRIPT_DIR/pictures/duck.png" "$HOME/Pictures/Icons/"
@@ -220,19 +267,45 @@ gs set org.gnome.desktop.interface cursor-theme 'Layan-white-cursors'
 gs set org.gnome.desktop.interface cursor-size 24
 gs set org.gnome.desktop.interface gtk-theme 'Layan-Dark'
 gs set org.gnome.desktop.interface icon-theme 'Tela-circle-purple-dark'
+# Ngoài GNOME, GTK đọc theme từ settings.ini chứ không từ gsettings: thiếu tệp này thì GTK rơi về
+# /etc/gtk-3.0/settings.ini của Ubuntu (Yaru) — app XWayland và fastfetch báo Yaru dù gsettings là Layan.
+for v in 3.0 4.0; do
+  mkdir -p "$HOME/.config/gtk-$v"
+  cat > "$HOME/.config/gtk-$v/settings.ini" <<'EOF'
+[Settings]
+gtk-theme-name=Layan-Dark
+gtk-icon-theme-name=Tela-circle-purple-dark
+gtk-cursor-theme-name=Layan-white-cursors
+gtk-cursor-theme-size=24
+gtk-font-name=Adwaita Sans 10
+gtk-application-prefer-dark-theme=1
+EOF
+done
+# Cursor mặc định cho app X11/XWayland (không đọc cursor.kdl của niri).
+mkdir -p "$HOME/.icons/default"
+cat > "$HOME/.icons/default/index.theme" <<'EOF'
+[Icon Theme]
+Inherits=Layan-white-cursors
+EOF
 gs set org.gnome.desktop.interface font-name 'Adwaita Sans 10'
 gs set org.gnome.desktop.interface document-font-name 'Adwaita Sans 10'
 gs set org.gnome.desktop.interface color-scheme 'prefer-dark'
 
 echo "==> Nemo: terminal mặc định + nemo-terminal"
 # Như niri/2-desktop.sh: «Open in Terminal» của Nemo mở foot.
-# Ubuntu dùng schema GNOME (không phải Cinnamon); máy minimal không có cinnamon vẫn chạy.
+# Nemo (cả bản Ubuntu) đọc schema Cinnamon, không đọc org.gnome…terminal; schema do cinnamon-desktop-data
+# (dependency của nemo) cài. Mặc định là gnome-terminal — Ubuntu 26.04 không có ⇒ bấm «Open in Terminal» không ra gì.
+# foot luôn chạy tmux session main ⇒ không mở cửa sổ foot mới mà mở tab tmux mới ở thư mục đang xem
+# (niri/nemo-open-terminal.sh); chưa có session thì mới mở foot.
 # Ubuntu không đóng gói nemo-terminal ⇒ fix-nemo-terminal.sh cài bản upstream qua nemo-python.
-gs set org.gnome.desktop.default-applications.terminal exec 'foot'
+install -Dm755 "$NIRI_DIR/nemo-open-terminal.sh" "$HOME/.local/bin/nemo-open-terminal"
+gs set org.cinnamon.desktop.default-applications.terminal exec "$HOME/.local/bin/nemo-open-terminal"
 
 "${APT[@]}" nemo-python gir1.2-vte-2.91
 
 "$NIRI_DIR/fix-nemo-terminal.sh"
+# Schema do fix-nemo-terminal.sh cài ⇒ đặt sau bước đó.
+gs set org.nemo.extensions.nemo-terminal default-terminal-height 8
 
 echo "==> foot + tmux"
 mkdir -p "$HOME/.config/foot"
@@ -246,6 +319,7 @@ underline-thickness=2px
 shell=tmux new-session -A -s main
 EOF
 cp -f --backup=numbered "$NIRI_DIR/.tmux.conf" "$HOME/"
+mkdir -p "$HOME/.config/fastfetch" && cp -f "$NIRI_DIR/fastfetch.jsonc" "$HOME/.config/fastfetch/config.jsonc"
 
 echo "==> nwg-look (GUI chỉnh GTK theme/icon/cursor)"
 
@@ -339,6 +413,16 @@ for svc in NetworkManager.service bluetooth.service polkit.service upower.servic
     sudo systemctl enable --now "$svc"
   fi
 done
+# App GUI (gufw, Cài đặt, pkexec, Software…) xin quyền qua polkit: cho $USER qua luôn, không hiện hộp mật khẩu.
+# polkitd tự nạp lại rules.d khi tệp đổi, không cần restart.
+sudo tee /etc/polkit-1/rules.d/49-nopasswd.rules >/dev/null <<EOF
+polkit.addRule(function(action, subject) {
+    if (subject.user == "$USER") {
+        return polkit.Result.YES;
+    }
+});
+EOF
+sudo chmod 0644 /etc/polkit-1/rules.d/49-nopasswd.rules
 # Ubuntu mặc định dùng ibus: chuyển sang fcitx5 để gõ Unikey.
 im-config -n fcitx5
 
@@ -363,12 +447,68 @@ else
   echo "Không có snapd; bỏ qua gỡ app snap."
 fi
 
+echo "==> LUKS: TPM 2.0 tự mở khoá ổ khi boot"
+# Máy chạy 24/7, restart rồi remote vào: hỏi passphrase lúc boot là kẹt (initramfs chưa có mạng/Tailscale).
+# Intune bắt mã hoá ổ ⇒ cài Ubuntu chọn «Encrypt with LUKS»; bước này gắn TPM, passphrase lúc cài giữ làm dự phòng.
+# PCR 7 (trạng thái Secure Boot): update kernel không ảnh hưởng; update BIOS, bật/tắt Secure Boot, reset TPM ⇒ lại hỏi passphrase.
+# Module tpm2-tss của dracut cần lệnh tpm2 (tpm2-tools): thiếu thì initramfs không có TPM, boot vẫn hỏi passphrase.
+LUKS_DEV=$(lsblk -nslpo NAME,FSTYPE "$(findmnt -nvo SOURCE /)" | awk '$2=="crypto_LUKS"{print $1; exit}')
+if [[ -z "$LUKS_DEV" ]]; then
+  echo "/ không nằm trên LUKS; bỏ qua."
+elif [[ ! -e /dev/tpmrm0 ]]; then
+  echo "Không có TPM 2.0; boot vẫn hỏi passphrase LUKS."
+else
+  "${APT[@]}" tpm2-tools
+  # Không pipe sang grep -q: grep thoát sớm ⇒ lệnh trước nhận SIGPIPE (141), pipefail coi cả dòng là lỗi.
+  if [[ $(sudo cryptsetup luksDump "$LUKS_DEV") != *systemd-tpm2* ]]; then
+    echo "Nhập passphrase LUKS đang có để gắn TPM:"
+    sudo systemd-cryptenroll --tpm2-device=auto --tpm2-pcrs=7 "$LUKS_DEV"
+  fi
+  # Thêm tpm2-device=auto vào cột options của dòng crypttab ứng với ổ này (dòng đã có thì để nguyên).
+  LUKS_UUID=$(sudo cryptsetup luksUUID "$LUKS_DEV")
+  CRYPTTAB_NEW=$(mktemp)
+  sudo awk -v u="$LUKS_UUID" -v d="$LUKS_DEV" 'BEGIN{OFS="\t"}
+    $1 !~ /^#/ && (index($2, u) || $2 == d) && $4 !~ /tpm2-device=/ {
+      if ($3 == "") $3 = "none"
+      $4 = ($4 == "" ? "luks" : $4) ",tpm2-device=auto"
+    } 1' /etc/crypttab > "$CRYPTTAB_NEW"
+  grep -qF "$LUKS_UUID" "$CRYPTTAB_NEW" || grep -qF "$LUKS_DEV" "$CRYPTTAB_NEW" \
+    || { echo "/etc/crypttab không có dòng cho $LUKS_DEV; sửa tay rồi chạy lại."; exit 1; }
+  if ! sudo cmp -s "$CRYPTTAB_NEW" /etc/crypttab; then
+    sudo cp --backup=numbered "$CRYPTTAB_NEW" /etc/crypttab
+  fi
+  rm -f "$CRYPTTAB_NEW"
+  # Dựng lại initramfs khi còn thiếu module TPM (crypttab vừa đổi hoặc vừa cài tpm2-tools).
+  # lsinitrd in ~2300 dòng: `lsinitrd | grep -q` luôn trả 141 dưới pipefail dù có module ⇒ script dừng
+  # ở đây, không tới bước Plymouth/greeter (đã gặp). So khớp trên output đã đọc hết.
+  has_tpm_initrd() { [[ $(sudo lsinitrd "/boot/initrd.img-$(uname -r)") == *libtss2-tcti-device* ]]; }
+  has_tpm_initrd || sudo update-initramfs -u
+  has_tpm_initrd || { echo "initramfs chưa có TPM; boot sẽ hỏi passphrase."; exit 1; }
+  echo "Gắn TPM xong. Reboot thử ngay tại máy: phải vào thẳng greeter, không hỏi passphrase."
+fi
+
+echo "==> Boot splash Plymouth: theme anime (GIF lặp, files/plymouth-anime)"
+# Chỉ áp khi máy có plymouth; GRUB cần "splash" trong GRUB_CMDLINE_LINUX_DEFAULT thì mới hiện.
+if dpkg -s plymouth >/dev/null 2>&1; then
+  T=/usr/share/plymouth/themes
+  sudo install -Dm644 -t "$T/anime" "$SCRIPT_DIR"/files/plymouth-anime/*
+  sudo update-alternatives --install "$T/default.plymouth" default.plymouth "$T/anime/anime.plymouth" 200
+  sudo update-alternatives --set default.plymouth "$T/anime/anime.plymouth"
+  sudo update-initramfs -u
+else
+  echo "Không có plymouth; bỏ qua boot splash."
+fi
+
 echo "==> Greeter: greetd + DMS greeter"
 if ! dms-greeter install --yes; then
   echo "dms-greeter install lỗi. Đăng nhập TTY và kiểm: journalctl -u dms-greeter -b." >&2
   echo "Nếu muốn quay lại GDM: sudo apt install gdm3 && sudo systemctl enable gdm." >&2
   exit 1
 fi
+# Tự đăng nhập rồi DMS khoá ngay: sau reboot RustDesk chạy dưới user; ở màn greeter nó nối được rồi đứt sau 6s.
+sudo grep -q '^\[initial_session\]' /etc/greetd/config.toml ||
+  printf '\n[initial_session]\ncommand = "niri-session"\nuser = "%s"\n' "$USER" | sudo tee -a /etc/greetd/config.toml >/dev/null
+jq '.lockAtStartup = true' ~/.config/dms/settings.json > ~/.config/dms/settings.json.tmp && mv ~/.config/dms/settings.json.tmp ~/.config/dms/settings.json
 
 cat <<EOF > ~/.gitconfig
 [user]
